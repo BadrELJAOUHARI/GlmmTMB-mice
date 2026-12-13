@@ -1,335 +1,135 @@
-mice.impute.2l.glmmTMB <- function(y,
-                                   ry,
-                                   x,
-                                   type,
-                                   wy = NULL,
-                                   ...) {
-  if (!requireNamespace("glmmTMB", quietly = TRUE)) {
-    stop("Package 'glmmTMB' is required.")
-  }
-  if (!requireNamespace("MASS", quietly = TRUE)) {
-    stop("Package 'MASS' is required.")
-  }
+# Adapted from mice.impute.2l.lmer (mice package, GPL).
+# The fitting and parameter extraction use glmmTMB.
+# Original: https://github.com/amices/mice/blob/master/R/mice.impute.2l.lmer.R
 
+mice.impute.2l.glmmTMB <- function(
+  y,
+  ry,
+  x,
+  type,
+  wy = NULL,
+  intercept = TRUE,
+  ...
+) {
   if (is.null(wy)) {
     wy <- !ry
   }
-
-  x <- as.data.frame(x, check.names = FALSE)
-
-  if (is.null(names(type))) {
-    names(type) <- colnames(x)
+  if (intercept) {
+    x <- cbind(1, as.matrix(x))
+    type <- c(2, type)
+    names(type)[1] <- colnames(x)[1] <- "(Intercept)"
   }
 
-  x <- cbind("(Intercept)" = 1, x)
-  type <- c("(Intercept)" = 2, type)
+  clust <- names(type[type == -2])
+  rande <- names(type[type == 2])
+  fixe <- names(type[type > 0])
 
-  cluster_name <- names(type[type == -2])
-  random_names <- names(type[type == 2])
-  fixed_names <- names(type[type > 0])
-
-  if (length(cluster_name) != 1) {
-    stop("Exactly one cluster variable must be coded as -2.")
+  if (length(clust) != 1L || length(rande) == 0L) {
+    stop("Specify one grouping variable and at least one random effect.")
   }
 
-  cluster_name <- cluster_name[[1]]
+  lev <- unique(x[, clust])
 
-  cluster_values <- unique(x[[cluster_name]])
-
-  x_fixed <- as.matrix(x[, fixed_names, drop = FALSE])
-  z_random <- as.matrix(x[, random_names, drop = FALSE])
-
-  x_observed <- x[ry, , drop = FALSE]
-  y_observed <- y[ry]
-  x_fixed_observed <- x_fixed[ry, , drop = FALSE]
-  z_random_observed <- z_random[ry, , drop = FALSE]
-
-  fixed_terms <- setdiff(fixed_names, "(Intercept)")
-  random_terms <- setdiff(random_names, "(Intercept)")
-
-  fixed_part <- if (length(fixed_terms) == 0) {
-    "1"
-  } else {
-    paste(fixed_terms, collapse = " + ")
-  }
-
-  random_part <- if (length(random_terms) == 0) {
-    "1"
-  } else {
-    paste("1 +", paste(random_terms, collapse = " + "))
-  }
-
-  imputation_formula <- as.formula(
-    paste0(
-      "y_observed ~ ",
-      fixed_part,
-      " + (",
-      random_part,
-      " | ",
-      cluster_name,
-      ")"
+  X <- x[, fixe, drop = FALSE]
+  Z <- x[, rande, drop = FALSE]
+  xobs <- x[ry, , drop = FALSE]
+  yobs <- y[ry]
+  Xobs <- X[ry, , drop = FALSE]
+  Zobs <- Z[ry, , drop = FALSE]
+  # Build the conditional mixed model.
+  fixed_terms <- setdiff(fixe, "(Intercept)")
+  random_terms <- setdiff(rande, "(Intercept)")
+  fixed_part <- paste(c(if (intercept) "1" else "0", fixed_terms), collapse = " + ")
+  random_part <- paste(c(if (intercept) "1" else "0", random_terms), collapse = " + ")
+  randmodel <- paste("yobs ~", fixed_part, "+ (", random_part, "|", clust, ")")
+  suppressWarnings(
+    fit <- try(
+      glmmTMB::glmmTMB(
+        formula(randmodel),
+        data = data.frame(yobs, xobs),
+        family = gaussian(),
+        ...
+      ),
+      silent = TRUE
     )
   )
-
-  fit_data <- data.frame(
-    y_observed = y_observed,
-    x_observed,
-    check.names = FALSE
-  )
-  fit_data[[cluster_name]] <- factor(fit_data[[cluster_name]])
-
-  fit <- try(
-    glmmTMB::glmmTMB(
-      formula = imputation_formula,
-      data = fit_data,
-      family = gaussian(),
-      REML = FALSE,
-      ...
-    ),
-    silent = TRUE
-  )
-
   if (inherits(fit, "try-error")) {
     stop("glmmTMB imputation model failed to fit.")
   }
 
+  # Draw the residual variance.
+  sigmahat <- stats::sigma(fit)
+  df <- length(yobs) - length(glmmTMB::fixef(fit)$cond)
+  sigma2star <- df * sigmahat^2 / rchisq(1, df)
 
-  # Draw residual variance.
-
-  sigma_hat <- sigma(fit)
-  beta_hat <- glmmTMB::fixef(fit)$cond
-
-  residual_df <- nrow(fit_data) - length(beta_hat)
-
-  if (
-    !is.finite(sigma_hat) ||
-      sigma_hat <= 0 ||
-      !is.finite(residual_df) ||
-      residual_df <= 0
-  ) {
-    stop("Residual variance could not be drawn from the glmmTMB imputation model.")
-  }
-
-  sigma2_star <- residual_df * sigma_hat^2 / rchisq(1, residual_df)
-
-  # Draw fixed effects.
-
-  beta_covariance <- try(
-    as.matrix(vcov(fit)$cond) * (sigma2_star / sigma_hat^2),
-    silent = TRUE
-  )
-
-  if (
-    inherits(beta_covariance, "try-error") ||
-      any(!is.finite(beta_covariance))
-  ) {
-    stop("Fixed-effect covariance was unavailable for the glmmTMB parameter draw.")
-  }
-
-  beta_covariance <- (beta_covariance + t(beta_covariance)) / 2
-
-  beta_chol <- try(
-    chol(beta_covariance),
-    silent = TRUE
-  )
-
-  if (inherits(beta_chol, "try-error")) {
-    stop("Fixed-effect covariance was not positive definite, so beta could not be drawn.")
-  }
-
-  beta_star <- as.numeric(
-    beta_hat +
-      t(beta_chol) %*% rnorm(length(beta_hat))
-  )
-  names(beta_star) <- names(beta_hat)
-
-  beta_star <- beta_star[fixed_names]
-
-  if (anyNA(beta_star)) {
-    stop("Could not align the fixed-effect draw with the imputation design matrix.")
-  }
-
-  # Draw random-effect covariance.
-
-  random_effect_estimates <- try(
-    as.matrix(glmmTMB::ranef(fit)$cond[[cluster_name]]),
-    silent = TRUE
-  )
-
-  if (
-    inherits(random_effect_estimates, "try-error") ||
-      nrow(random_effect_estimates) == 0
-  ) {
-    stop("Could not extract random effects from the glmmTMB imputation model.")
-  }
-
-  random_effect_estimates <- random_effect_estimates[
-    ,
-    random_names,
-    drop = FALSE
-  ]
-
-  lambda <- t(random_effect_estimates) %*% random_effect_estimates
-  df_psi <- nrow(random_effect_estimates)
-
-  temp_psi_star <- stats::rWishart(
-    1,
-    df_psi,
-    diag(nrow(lambda))
-  )[, , 1]
-
+  # Draw the fixed effects.
+  beta <- glmmTMB::fixef(fit)$cond
+  # Rescale the fitted covariance using the drawn residual variance.
+  covmat <- (sigma2star / sigmahat^2) * as.matrix(stats::vcov(fit)$cond)
+  rv <- t(chol(covmat))
+  beta.star <- beta + rv %*% rnorm(ncol(rv))
+  # Draw the random-effects covariance matrix.
+  rancoef <- as.matrix(glmmTMB::ranef(fit)$cond[[clust]])
+  lambda <- t(rancoef) %*% rancoef
+  df.psi <- nrow(rancoef)
+  temp.psi.star <- stats::rWishart(1, df.psi, diag(nrow(lambda)))[, , 1]
   temp <- MASS::ginv(lambda)
-  eigen_temp <- eigen(temp)
-
-  if (sum(eigen_temp$values > 0) == length(eigen_temp$values)) {
-    decomposition <- eigen_temp$vectors %*%
-      diag(
-        sqrt(eigen_temp$values),
-        nrow = length(eigen_temp$values)
-      )
-
-    psi_star <- MASS::ginv(
-      decomposition %*% temp_psi_star %*% t(decomposition)
-    )
+  ev <- eigen(temp)
+  if (sum(ev$values > 0) == length(ev$values)) {
+    deco <- ev$vectors %*% diag(sqrt(ev$values), nrow = length(ev$values))
+    psi.star <- MASS::ginv(deco %*% temp.psi.star %*% t(deco))
   } else {
-    temp_svd <- try(svd(lambda), silent = TRUE)
-
-    if (!inherits(temp_svd, "try-error")) {
-      decomposition <- temp_svd$u %*%
-        diag(
-          sqrt(temp_svd$d),
-          nrow = length(temp_svd$d)
-        )
-
-      psi_star <- MASS::ginv(
-        decomposition %*% temp_psi_star %*% t(decomposition)
-      )
+    temp.svd <- try(svd(lambda), silent = TRUE)
+    if (!inherits(temp.svd, "try-error")) {
+      deco <- temp.svd$u %*% diag(sqrt(temp.svd$d), nrow = length(temp.svd$d))
+      psi.star <- MASS::ginv(deco %*% temp.psi.star %*% t(deco))
     } else {
-      psi_star <- temp
+      psi.star <- temp
       warning("psi fixed to estimate")
     }
   }
-
-
-  # Draw cluster effects and impute missing values.
-
-  imputed_y <- y
-  observed_clusters <- unique(x_observed[[cluster_name]])
-
-  for (cluster_value in cluster_values) {
-    missing_in_cluster <- wy & x[[cluster_name]] == cluster_value
-
-    if (!any(missing_in_cluster)) {
-      next
-    }
-
-    if (cluster_value %in% observed_clusters) {
-      observed_in_cluster <- x_observed[[cluster_name]] == cluster_value
-
-      x_cluster <- x_fixed_observed[
-        observed_in_cluster,
-        ,
-        drop = FALSE
-      ]
-
-      z_cluster <- z_random_observed[
-        observed_in_cluster,
-        ,
-        drop = FALSE
-      ]
-
-      y_cluster <- y_observed[observed_in_cluster]
-
-      sigma2_matrix <- diag(
-        sigma2_star,
-        nrow = nrow(z_cluster)
-      )
-
-      gain_matrix <- psi_star %*%
-        t(z_cluster) %*%
-        MASS::ginv(
-          z_cluster %*%
-            psi_star %*%
-            t(z_cluster) +
-            sigma2_matrix
-        )
-
-      random_mean <- gain_matrix %*%
-        (y_cluster - x_cluster %*% beta_star)
-
-      random_covariance <- psi_star -
-        gain_matrix %*%
-        z_cluster %*%
-        psi_star
+  # Draw school effects conditional on the observed values.
+  for (jj in lev) {
+    if (jj %in% unique(xobs[, clust])) {
+      Xi <- Xobs[xobs[, clust] == jj, , drop = FALSE]
+      Zi <- Zobs[xobs[, clust] == jj, , drop = FALSE]
+      yi <- yobs[xobs[, clust] == jj]
+      sigma2 <- diag(sigma2star, nrow = nrow(Zi))
+      Mi <- psi.star %*%
+        t(Zi) %*%
+        MASS::ginv(Zi %*% psi.star %*% t(Zi) + sigma2)
+      myi <- Mi %*% (yi - Xi %*% beta.star)
+      vyi <- psi.star - Mi %*% Zi %*% psi.star
     } else {
-      random_mean <- matrix(
-        0,
-        nrow = nrow(psi_star),
-        ncol = 1
-      )
-      random_covariance <- psi_star
+      myi <- matrix(0, nrow = nrow(psi.star), ncol = 1)
+      vyi <- psi.star
     }
-
-    # Same random-effect draw used by mice::2l.lmer (eigen first then SVD).
-    random_covariance <- random_covariance -
-      upper.tri(random_covariance) * random_covariance +
-      t(lower.tri(random_covariance) * random_covariance)
-
-    random_eigen <- eigen(random_covariance)
-
-    if (sum(random_eigen$values > 0) == length(random_eigen$values)) {
-      transform <- random_eigen$vectors %*%
-        sqrt(diag(
-          random_eigen$values,
-          nrow = length(random_eigen$values)
-        ))
-
-      random_draw <- as.numeric(
-        random_mean +
-          transform %*% rnorm(length(random_mean))
-      )
+    vyi <- vyi - upper.tri(vyi) * vyi + t(lower.tri(vyi) * vyi)
+    # Draw from the school-specific conditional distribution.
+    deco1 <- eigen(vyi)
+    if (sum(deco1$values > 0) == length(deco1$values)) {
+      A <- deco1$vectors %*%
+        sqrt(diag(deco1$values, nrow = length(deco1$values)))
+      bi.star <- myi + A %*% rnorm(length(myi))
     } else {
-      random_svd <- try(svd(random_covariance), silent = TRUE)
-
-      if (!inherits(random_svd, "try-error")) {
-        transform <- random_svd$u %*%
-          sqrt(diag(
-            random_svd$d,
-            nrow = length(random_svd$d)
-          ))
-
-        random_draw <- as.numeric(
-          random_mean +
-            transform %*% rnorm(length(random_mean))
-        )
+      # Use SVD if the eigenvalue decomposition is singular.
+      deco1 <- try(svd(vyi), silent = TRUE)
+      if (!inherits(deco1, "try-error")) {
+        A <- deco1$u %*% sqrt(diag(deco1$d, nrow = length(deco1$d)))
+        bi.star <- myi + A %*% rnorm(length(myi))
       } else {
-        random_draw <- as.numeric(random_mean)
-        warning("Random effect fixed to estimate")
+        bi.star <- myi
+        warning("b_", jj, " fixed to estimate")
       }
     }
-
-    x_missing <- x_fixed[
-      missing_in_cluster,
-      ,
-      drop = FALSE
-    ]
-
-    z_missing <- z_random[
-      missing_in_cluster,
-      ,
-      drop = FALSE
-    ]
-
-    imputed_y[missing_in_cluster] <- as.numeric(
-      x_missing %*% beta_star +
-        z_missing %*% random_draw +
-        rnorm(
-          sum(missing_in_cluster),
-          mean = 0,
-          sd = sqrt(sigma2_star)
-        )
+    # Generate the missing values, including residual noise.
+    y[wy & x[, clust] == jj] <- as.vector(
+      as.matrix(X[wy & x[, clust] == jj, , drop = FALSE]) %*%
+        beta.star +
+        as.matrix(Z[wy & x[, clust] == jj, , drop = FALSE]) %*%
+          as.matrix(bi.star) +
+        rnorm(sum(wy & x[, clust] == jj)) * sqrt(sigma2star)
     )
   }
-
-  imputed_y[wy]
+  y[wy]
 }
